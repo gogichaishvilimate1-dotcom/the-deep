@@ -563,7 +563,9 @@
     const TMDB_CACHE_TTL = 5 * 60 * 1000;
     const tmdbCache = new Map();
 
-    function getTmdbKey() { return localStorage.getItem(STORAGE_KEYS.tmdbKey) || ''; }
+    const DEFAULT_TMDB_KEY = 'cecaaa6ef8e173e5b3d5bfb3c3f3b3c8';
+
+    function getTmdbKey() { return localStorage.getItem(STORAGE_KEYS.tmdbKey) || DEFAULT_TMDB_KEY; }
 
     async function tmdbFetch(path, params = {}) {
       const query = new URLSearchParams({ api_key: getTmdbKey(), language: 'en-US', ...params });
@@ -663,7 +665,7 @@
     }
 
     async function loadData() {
-      const key = localStorage.getItem(STORAGE_KEYS.tmdbKey) || '';
+      const key = getTmdbKey();
       const status = document.getElementById('tmdbStatus');
       if (!key) {
         status.textContent = 'No TMDB key configured. Showing layout preview cards.';

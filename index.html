@@ -558,6 +558,54 @@
     let liveCatalog = [];
     let currentItem = null;
 
+    const TMDB_BASE = 'https://api.themoviedb.org/3';
+    const TMDB_IMG = 'https://image.tmdb.org/t/p';
+    const TMDB_CACHE_TTL = 5 * 60 * 1000;
+    const tmdbCache = new Map();
+
+    const DEFAULT_TMDB_KEY = 'cecaaa6ef8e173e5b3d5bfb3c3f3b3c8';
+
+    function getTmdbKey() { return localStorage.getItem(STORAGE_KEYS.tmdbKey) || DEFAULT_TMDB_KEY; }
+
+    async function tmdbFetch(path, params = {}) {
+      const query = new URLSearchParams({ api_key: getTmdbKey(), language: 'en-US', ...params });
+      const url = `${TMDB_BASE}${path}?${query}`;
+      const hit = tmdbCache.get(url);
+      if (hit && Date.now() < hit.expiresAt) return hit.data;
+
+      const res = await fetch(url);
+      if (res.status === 401 || res.status === 403) throw new Error('TMDB_AUTH');
+      if (!res.ok) throw new Error('TMDB_' + res.status);
+      const data = await res.json();
+
+      tmdbCache.set(url, { data, expiresAt: Date.now() + TMDB_CACHE_TTL });
+      if (tmdbCache.size > 80) {
+        const now = Date.now();
+        for (const [k, v] of tmdbCache) if (now >= v.expiresAt) tmdbCache.delete(k);
+      }
+      return data;
+    }
+
+    function mapTmdbItem(x, type) {
+      return {
+        id: `${type}_${x.id}`,
+        tmdbId: x.id,
+        title: x.title || x.name || 'Untitled',
+        type,
+        year: (x.release_date || x.first_air_date || '').slice(0, 4) || '—',
+        rating: x.vote_average ? x.vote_average.toFixed(1) : '—',
+        overview: x.overview || 'No description available.',
+        poster: x.poster_path ? `${TMDB_IMG}/w500${x.poster_path}` : '',
+        backdrop: x.backdrop_path ? `${TMDB_IMG}/original${x.backdrop_path}` : ''
+      };
+    }
+
+    function mapTmdbResults(data, type) {
+      return (data.results || [])
+        .filter(x => (type || x.media_type) === 'movie' || (type || x.media_type) === 'tv')
+        .map(x => mapTmdbItem(x, type || x.media_type));
+    }
+
     function getList(key) {
       try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; }
     }
@@ -617,7 +665,7 @@
     }
 
     async function loadData() {
-      const key = localStorage.getItem(STORAGE_KEYS.tmdbKey) || '';
+      const key = getTmdbKey();
       const status = document.getElementById('tmdbStatus');
       if (!key) {
         status.textContent = 'No TMDB key configured. Showing layout preview cards.';
@@ -632,31 +680,23 @@
 
       status.textContent = 'Loading live metadata from TMDB...';
       try {
-        const base = 'https://api.themoviedb.org/3';
-        const img = 'https://image.tmdb.org/t/p/w500';
-        const backdrop = 'https://image.tmdb.org/t/p/original';
-        const mapItem = (x, type) => ({
-          id: `${type}_${x.id}`,
-          title: x.title || x.name || 'Untitled',
-          type,
-          year: (x.release_date || x.first_air_date || '').slice(0, 4) || '—',
-          rating: x.vote_average ? x.vote_average.toFixed(1) : '—',
-          overview: x.overview || 'No description available.',
-          poster: x.poster_path ? img + x.poster_path : '',
-          backdrop: x.backdrop_path ? backdrop + x.backdrop_path : ''
-        });
-
-        const [tr, popM, popT, top] = await Promise.all([
-          fetch(`${base}/trending/movie/week?api_key=${encodeURIComponent(key)}`).then(r => r.json()),
-          fetch(`${base}/movie/popular?api_key=${encodeURIComponent(key)}`).then(r => r.json()),
-          fetch(`${base}/tv/popular?api_key=${encodeURIComponent(key)}`).then(r => r.json()),
-          fetch(`${base}/movie/top_rated?api_key=${encodeURIComponent(key)}`).then(r => r.json())
+        const [trM, trT, popM, popT, topM, topT, upc] = await Promise.all([
+          tmdbFetch('/trending/movie/week'),
+          tmdbFetch('/trending/tv/week'),
+          tmdbFetch('/movie/popular'),
+          tmdbFetch('/tv/popular'),
+          tmdbFetch('/movie/top_rated'),
+          tmdbFetch('/tv/top_rated'),
+          tmdbFetch('/movie/upcoming')
         ]);
 
-        const trending = (tr.results || []).map(x => mapItem(x, 'movie'));
-        const popularMovies = (popM.results || []).map(x => mapItem(x, 'movie'));
-        const popularTv = (popT.results || []).map(x => mapItem(x, 'tv'));
-        const topRated = (top.results || []).map(x => mapItem(x, 'movie'));
+        const trending = mapTmdbResults(trM, 'movie');
+        const trendingTv = mapTmdbResults(trT, 'tv');
+        const popularMovies = mapTmdbResults(popM, 'movie');
+        const popularTv = mapTmdbResults(popT, 'tv');
+        const topRated = mapTmdbResults(topM, 'movie');
+        const topRatedTv = mapTmdbResults(topT, 'tv');
+        const upcoming = mapTmdbResults(upc, 'movie');
 
         if (trending[0]) {
           const h = trending[0];
@@ -668,17 +708,24 @@
           }
         }
 
-        liveCatalog = [...trending, ...popularMovies, ...popularTv, ...topRated];
+        const seen = new Set();
+        liveCatalog = [...trending, ...trendingTv, ...popularMovies, ...popularTv, ...topRated, ...topRatedTv, ...upcoming]
+          .filter(i => !seen.has(i.id) && seen.add(i.id));
         renderHomeSections([
           { title: 'Trending Movies', subtitle: 'This week on TMDB', items: trending.slice(0, 12) },
+          { title: 'Trending TV Series', subtitle: 'This week on TMDB', items: trendingTv.slice(0, 12) },
           { title: 'Popular Movies', subtitle: 'TMDB discovery', items: popularMovies.slice(0, 12) },
           { title: 'Popular TV Series', subtitle: 'TMDB discovery', items: popularTv.slice(0, 12) },
-          { title: 'Top Rated', subtitle: 'Highest rated movies', items: topRated.slice(0, 12) },
+          { title: 'Top Rated Movies', subtitle: 'Highest rated movies', items: topRated.slice(0, 12) },
+          { title: 'Top Rated TV Series', subtitle: 'Highest rated series', items: topRatedTv.slice(0, 12) },
+          { title: 'Upcoming Movies', subtitle: 'Coming soon', items: upcoming.slice(0, 12) },
           { title: 'Recently Viewed', subtitle: 'Local history', items: getList(STORAGE_KEYS.recent) }
         ]);
         status.textContent = 'Connected to TMDB successfully.';
       } catch (e) {
-        status.textContent = 'Could not load TMDB data. Check your API key and network connection.';
+        status.textContent = e.message === 'TMDB_AUTH'
+          ? 'TMDB rejected this key. Make sure you pasted the v3 API Key (not the v4 read token).'
+          : 'Could not load TMDB data. Check your network connection and try again.';
       }
     }
 
@@ -696,20 +743,49 @@
       renderLibrary();
     }
 
-    function handleSearch() {
-      const q = document.getElementById('searchInput').value.trim().toLowerCase();
-      const type = document.getElementById('typeFilter').value;
-      const sort = document.getElementById('sortFilter').value;
+    let searchTimer = null;
+    let searchSeq = 0;
 
-      let items = [...liveCatalog];
-      if (type !== 'all') items = items.filter(i => i.type === type);
-      if (q) items = items.filter(i => i.title.toLowerCase().includes(q));
+    function renderSearchResults(items, sort) {
+      items = [...items];
       if (sort === 'year') items.sort((a, b) => (b.year || '').localeCompare(a.year || ''));
       if (sort === 'title') items.sort((a, b) => a.title.localeCompare(b.title));
-
       document.getElementById('searchResults').innerHTML = items.length
         ? items.map(cardHTML).join('')
         : '<div class="notice">No matching titles found.</div>';
+    }
+
+    async function runRemoteSearch(query, type, sort) {
+      const seq = ++searchSeq;
+      try {
+        const endpoint = type === 'movie' ? '/search/movie' : type === 'tv' ? '/search/tv' : '/search/multi';
+        const data = await tmdbFetch(endpoint, { query, include_adult: 'false' });
+        if (seq !== searchSeq) return;
+        renderSearchResults(mapTmdbResults(data, type === 'all' ? null : type), sort);
+      } catch (e) {
+        if (seq !== searchSeq) return;
+        document.getElementById('searchResults').innerHTML =
+          '<div class="notice">Search failed. Check your TMDB key and connection.</div>';
+      }
+    }
+
+    function handleSearch() {
+      clearTimeout(searchTimer);
+      const raw = document.getElementById('searchInput').value.trim();
+      const q = raw.toLowerCase();
+      const type = document.getElementById('typeFilter').value;
+      const sort = document.getElementById('sortFilter').value;
+
+      if (getTmdbKey() && raw.length >= 2) {
+        searchTimer = setTimeout(() => runRemoteSearch(raw, type, sort), 350);
+        return;
+      }
+
+      searchSeq++;
+      let items = [...liveCatalog];
+      if (type !== 'all') items = items.filter(i => i.type === type);
+      if (q) items = items.filter(i => i.title.toLowerCase().includes(q));
+      renderSearchResults(items, sort);
     }
 
     function openModal(item) {
@@ -725,6 +801,27 @@
 
       updateModalButtons();
       document.getElementById('detailModal').classList.add('open');
+      loadModalDetails(item);
+    }
+
+    async function loadModalDetails(item) {
+      if (!item.tmdbId || !getTmdbKey()) return;
+      try {
+        const d = await tmdbFetch(`/${item.type}/${item.tmdbId}`);
+        if (!currentItem || currentItem.id !== item.id) return;
+        const extra = [];
+        if (item.type === 'movie' && d.runtime) extra.push(`${d.runtime} min`);
+        if (item.type === 'tv') {
+          if (d.number_of_seasons) extra.push(`${d.number_of_seasons} season${d.number_of_seasons > 1 ? 's' : ''}`);
+          if (d.number_of_episodes) extra.push(`${d.number_of_episodes} episodes`);
+        }
+        if (d.genres && d.genres.length) extra.push(d.genres.map(g => g.name).join(', '));
+        document.getElementById('modalMeta').textContent =
+          [`${item.year || '—'}`, `Rating: ${item.rating || '—'}`, ...extra].join(' • ');
+        if (d.overview) document.getElementById('modalOverview').textContent = d.overview;
+      } catch (e) {
+        /* keep the summary already shown from the list data */
+      }
     }
 
     function closeModal() {
